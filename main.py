@@ -4,11 +4,22 @@ import random
 import time
 import sys
 import math
+import threading
+import queue
+from collections import deque
 from PyQt5.QtWidgets import QApplication, QFileDialog
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
+
+
+# === UTILS PER PYINSTALLER ===
+def resource_path(relative_path):
+    if hasattr(sys, '_MEIPASS'):
+        return os.path.join(sys._MEIPASS, relative_path)
+    return os.path.join(os.path.abspath("."), relative_path)
+
 
 # === CONFIGURAZIONE TEMPLATE ===
-TEMPLATE_FILE = "template.png"
+TEMPLATE_FILE = resource_path("template.png")
 RECT_X, RECT_Y = 76, 221
 RECT_W, RECT_H = 1535, 903
 
@@ -17,199 +28,227 @@ FPS = 60
 INTERVALLO_SCAN = 5
 CROCE_INTERVALLO = 120  # ogni 120 secondi evento 2x2
 
-# ---------------------- UTILI ----------------------
-def carica_immagini(cartella, catalogo):
-    """Carica nuove immagini nel catalogo."""
-    added = 0
-    for file in sorted(os.listdir(cartella)):
-        if file.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")):
-            path = os.path.join(cartella, file)
-            if path not in catalogo:
-                try:
-                    img = Image.open(path).convert("RGBA")
-                    catalogo[path] = img.copy()
-                    added += 1
-                except Exception as e:
-                    print(f"Errore con {path}: {e}")
-    return added
 
-def crea_slide_con_template(img):
-    """Inserisce l'immagine nel riquadro del template con sfondo blur."""
+# ---------------------- UTILI ----------------------
+def crea_slide_con_template(img: Image.Image) -> Image.Image:
+    """Inserisce l'immagine nel template (PIL) con sfondo blur.
+       Restituisce una PIL 'finale' NON ridimensionata allo schermo."""
     template = Image.open(TEMPLATE_FILE).convert("RGBA")
+
+    # sfondo blur nel riquadro
     blur_bg = img.copy().resize((RECT_W, RECT_H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(30))
+
+    # immagine adattata nel riquadro mantenendo proporzioni
     fit = img.copy()
     fit.thumbnail((RECT_W, RECT_H), Image.LANCZOS)
+
+    # composizione riquadro
     canvas = Image.new("RGBA", (RECT_W, RECT_H))
     canvas.paste(blur_bg, (0, 0))
     pos_x = (RECT_W - fit.width) // 2
     pos_y = (RECT_H - fit.height) // 2
     canvas.paste(fit, (pos_x, pos_y), fit)
+
+    # incolla nel template
     template.paste(canvas, (RECT_X, RECT_Y), canvas)
     return template
 
-def pygame_image_from_pil(pil_image, target_size):
-    img = pil_image.copy()
-    img.thumbnail(target_size, Image.LANCZOS)
+
+def pil_to_surface_fit(pil_image: Image.Image, screen_size) -> pygame.Surface:
+    """Converte PIL -> Surface adattando l'immagine allo schermo
+       MANTENENDO le proporzioni (senza stirare)."""
+    sw, sh = screen_size
+    img = pil_image.copy().convert("RGBA")
+
+    # Adatta l'immagine dentro lo schermo mantenendo l'aspect ratio (ImageOps.contain)
+    img = ImageOps.contain(img, (sw, sh), Image.LANCZOS)
+
     mode = img.mode
     size = img.size
     data = img.tobytes()
-    return pygame.image.fromstring(data, size, mode)
+    surf = pygame.image.fromstring(data, size, mode).convert_alpha()
+    return surf
 
-# ---------------------- UTILI ANIMAZIONE ----------------------
+
 def center(screen, surface):
-    return surface.get_rect(center=(screen.get_width()//2, screen.get_height()//2))
+    return surface.get_rect(center=(screen.get_width() // 2, screen.get_height() // 2))
 
-def t_ease_in_out(t):
-    return t*t*(3 - 2*t)
 
-# ---------------------- EFFETTI ----------------------
+# ---------------------- THREAD LOADER ----------------------
+def image_loader(cartella, out_queue: queue.Queue, stop_event: threading.Event):
+    """Thread: scandisce la cartella, elabora con template e mette PIL pronte in coda."""
+    viste = set()
+    while not stop_event.is_set():
+        try:
+            files = sorted(os.listdir(cartella))
+        except Exception as e:
+            print(f"Errore lettura cartella: {e}")
+            time.sleep(INTERVALLO_SCAN)
+            continue
+
+        for file in files:
+            if stop_event.is_set():
+                break
+            if file.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")):
+                path = os.path.join(cartella, file)
+                if path not in viste:
+                    try:
+                        img = Image.open(path).convert("RGBA")
+                        final_pil = crea_slide_con_template(img)
+                        out_queue.put(final_pil)  # metto PIL, non Surface (così il main adatta allo schermo reale)
+                        viste.add(path)
+                    except Exception as e:
+                        print(f"Errore con {path}: {e}")
+
+        # pausa leggera per non saturare
+        for _ in range(INTERVALLO_SCAN * 10):
+            if stop_event.is_set():
+                break
+            time.sleep(0.1)
+
+
+# ---------------------- EFFETTI (frame-based, non bloccanti) ----------------------
 def effetto_dissolvenza(screen, surf, tempo, clock):
     rect = center(screen, surf)
-    for alpha in range(0, 256, 10):
+    start = time.time()
+    while time.time() - start < tempo:
+        alpha = int(((time.time() - start) / tempo) * 255)
+        if alpha > 255:
+            alpha = 255
         screen.fill((0, 0, 0))
         temp = surf.copy()
         temp.set_alpha(alpha)
         screen.blit(temp, rect)
+        draw_close_button(screen)
         pygame.display.flip()
         clock.tick(FPS)
-    pygame.time.wait(int(tempo*1000))
+
 
 def effetto_zoom(screen, surf, tempo, clock):
-    cx, cy = screen.get_width()//2, screen.get_height()//2
+    cx, cy = screen.get_width() // 2, screen.get_height() // 2
     w, h = surf.get_size()
-    for scale in range(80, 115, 3):
-        zoomed = pygame.transform.smoothscale(surf, (w*scale//100, h*scale//100))
+    start = time.time()
+    while time.time() - start < tempo:
+        t = (time.time() - start) / tempo
+        scale = 1.0 + 0.12 * t
+        zoomed = pygame.transform.smoothscale(surf, (int(w * scale), int(h * scale)))
         rect = zoomed.get_rect(center=(cx, cy))
-        screen.fill((0,0,0))
+        screen.fill((0, 0, 0))
         screen.blit(zoomed, rect)
+        draw_close_button(screen)
         pygame.display.flip()
         clock.tick(FPS)
-    pygame.time.wait(int(tempo*1000))
+
 
 def effetto_slide_verticale(screen, surf, tempo, clock):
-    """Immagine che scorre dall'alto al centro, sempre centrata."""
-    cx, cy = screen.get_width()//2, screen.get_height()//2
-    target_rect = surf.get_rect(center=(cx, cy))
-    start_y = -target_rect.height
-    for y in range(start_y, target_rect.top+1, 20):
-        rect = target_rect.copy()
+    cx, cy = screen.get_width() // 2, screen.get_height() // 2
+    target = surf.get_rect(center=(cx, cy))
+    start_y = -target.height
+    steps = max(1, int(FPS * tempo))
+    for i in range(steps):
+        y = int(start_y + (target.top - start_y) * (i / steps))
+        rect = target.copy()
         rect.top = y
-        screen.fill((0,0,0))
+        screen.fill((0, 0, 0))
         screen.blit(surf, rect)
+        draw_close_button(screen)
         pygame.display.flip()
         clock.tick(FPS)
-    pygame.time.wait(int(tempo*1000))
+
 
 def effetto_rotazione(screen, surf, tempo, clock):
-    cx, cy = screen.get_width()//2, screen.get_height()//2
-    for angle in range(0, 361, 12):
+    cx, cy = screen.get_width() // 2, screen.get_height() // 2
+    steps = max(1, int(FPS * tempo))
+    for i in range(steps):
+        angle = int(360 * (i / steps))
         rotated = pygame.transform.rotate(surf, angle)
         rect = rotated.get_rect(center=(cx, cy))
-        screen.fill((0,0,0))
+        screen.fill((0, 0, 0))
         screen.blit(rotated, rect)
+        draw_close_button(screen)
         pygame.display.flip()
         clock.tick(FPS)
-    pygame.time.wait(int(tempo*1000))
 
-def effetto_glitch(screen, surf, tempo, clock):
-    base = surf.copy()
-    rect = center(screen, base)
-    w, h = base.get_size()
-    screen.fill((0,0,0))
-    screen.blit(base, rect)
-    for _ in range(6):
-        y = random.randint(0, h-30)
-        hh = random.randint(6, 40)
-        slice_rect = pygame.Rect(0, y, w, hh)
-        slice_surf = base.subsurface(slice_rect).copy()
-        off = random.randint(-40, 40)
-        screen.blit(slice_surf, (rect.left + off, rect.top + y))
-    pygame.display.flip()
-    pygame.time.wait(int(tempo*1000))
 
-def effetto_mosaico_pixel(screen, surf, tempo, clock):
-    rect = center(screen, surf)
-    w, h = surf.get_size()
-    cols, rows = 20, 12
-    tile_w, tile_h = w//cols, h//rows
-    screen.fill((0,0,0))
-    for y in range(rows):
-        for x in range(cols):
-            area = pygame.Rect(x*tile_w, y*tile_h, tile_w, tile_h)
-            part = surf.subsurface(area).copy()
-            screen.blit(part, (rect.left + x*tile_w, rect.top + y*tile_h))
-        pygame.display.flip()
-        clock.tick(120)
-    pygame.time.wait(int(tempo*1000))
+# ---------------------- BOTTONE DI CHIUSURA ----------------------
+close_rect = pygame.Rect(0, 0, 60, 40)
 
-# ---------------------- CROCE 2x2 ----------------------
-def effetto_croce(screen, immagini, clock):
+def draw_close_button(screen):
+    mx, my = pygame.mouse.get_pos()
     sw, sh = screen.get_size()
-    half_w, half_h = sw//2, sh//2
-    quads = [(0,0), (half_w,0), (0,half_h), (half_w,half_h)]
-    surfs = []
-    for img in immagini:
-        final_img = crea_slide_con_template(img)
-        s = pygame_image_from_pil(final_img, (half_w, half_h))
-        surfs.append(s)
+    close_rect.topleft = (sw - 60, 0)
+    # appare solo se passi sull'angolo alto destro
+    if mx > sw - 80 and my < 60:
+        s = pygame.Surface((close_rect.width, close_rect.height), pygame.SRCALPHA)
+        s.fill((0, 0, 0, 140))  # semi-trasparente
+        screen.blit(s, close_rect.topleft)
+        font = pygame.font.SysFont("Arial", 24, bold=True)
+        text = font.render("X", True, (255, 80, 80))
+        screen.blit(text, text.get_rect(center=close_rect.center))
 
-    screen.fill((0,0,0))
-    for surf, pos in zip(surfs, quads):
-        rect = surf.get_rect(center=(pos[0]+half_w//2, pos[1]+half_h//2))
-        screen.blit(surf, rect)
-    pygame.display.flip()
-    pygame.time.wait(6000)
+def check_close_event(event):
+    return event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and close_rect.collidepoint(event.pos)
+
 
 # ---------------------- SLIDESHOW ----------------------
 def slideshow(cartella):
     pygame.init()
-    screen = pygame.display.set_mode((0,0), pygame.FULLSCREEN)
+    screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)  # usa risoluzione nativa
     clock = pygame.time.Clock()
+    pygame.mouse.set_visible(True)
 
-    catalogo = {}
-    carica_immagini(cartella, catalogo)
+    # coda immagini (PIL) dal loader + cache ciclica (Surface) per loop infinito
+    pil_queue = queue.Queue(maxsize=30)
+    cache = deque()   # conterrà Surface già adattate allo schermo
+    idx = 0           # indice per ciclo infinito sulla cache
 
-    def refill_queue():
-        q = list(catalogo.values())
-        random.shuffle(q)
-        return q
+    stop_event = threading.Event()
+    loader = threading.Thread(target=image_loader, args=(cartella, pil_queue, stop_event), daemon=True)
+    loader.start()
 
-    queue = refill_queue()
-    ultimo_scan = time.time()
-    ultimo_croce = time.time()
-
-    effetti = [effetto_dissolvenza, effetto_zoom, effetto_slide_verticale,
-               effetto_rotazione, effetto_glitch, effetto_mosaico_pixel]
+    effetti = [effetto_dissolvenza, effetto_zoom, effetto_rotazione, effetto_slide_verticale]
 
     running = True
     try:
         while running:
+            # eventi
             for event in pygame.event.get():
                 if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
                     running = False
+                if check_close_event(event):
+                    running = False
+                if event.type == pygame.VIDEORESIZE:
+                    # se mai usassi finestra non full, riconverti le surface al nuovo size
+                    new_size = screen.get_size()
+                    cache = deque(pil_to_surface_fit(pil, new_size) for pil in (Image.open(TEMPLATE_FILE),))  # placeholder
 
-            if time.time() - ultimo_scan > INTERVALLO_SCAN:
-                carica_immagini(cartella, catalogo)
-                if not queue:
-                    queue = refill_queue()
-                ultimo_scan = time.time()
+            # consuma nuove PIL dalla coda e converte in Surface dimensionata allo schermo
+            while not pil_queue.empty():
+                try:
+                    pil_img = pil_queue.get_nowait()
+                except queue.Empty:
+                    break
+                surf = pil_to_surface_fit(pil_img, screen.get_size())
+                cache.append(surf)
 
-            if time.time() - ultimo_croce > CROCE_INTERVALLO and len(catalogo) >= 4:
-                imgs = random.sample(list(catalogo.values()), 4)
-                effetto_croce(screen, imgs, clock)
-                ultimo_croce = time.time()
-
-            if not queue:
-                queue = refill_queue()
-
-            img = queue.pop(0)
-            final_img = crea_slide_con_template(img)
-            surf = pygame_image_from_pil(final_img, screen.get_size())
-            effetto = random.choice(effetti)
-            effetto(screen, surf, TEMPO_MOSTRA, clock)
+            # LOOP INFINITO: se non ci sono nuove immagini, cicla la cache
+            if cache:
+                # scegli prossima surface dalla cache
+                surf = cache[idx % len(cache)]
+                idx += 1
+                effetto = random.choice(effetti)
+                effetto(screen, surf, TEMPO_MOSTRA, clock)
+            else:
+                # nessuna immagine ancora pronta
+                screen.fill((0, 0, 0))
+                draw_close_button(screen)
+                pygame.display.flip()
+                clock.tick(30)
 
     finally:
+        stop_event.set()
         pygame.quit()
+
 
 # ---------------------- AVVIO ----------------------
 if __name__ == "__main__":
