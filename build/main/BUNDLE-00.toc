@@ -1,0 +1,3 @@
+([('main',
+   '/Users/federicofiorio/PycharmProjects/SliderImage/dist/main',
+   'EXECUTABLE')],)
